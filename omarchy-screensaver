@@ -1,0 +1,8 @@
+#!/bin/bash
+# Replaces Omarchy's screensaver program (ttfx text effects) with the Game of Life one.
+# Picked up because ~/.config/hypr/hyprland.lua puts this folder first on Hyprland's PATH.
+# Falls back to Omarchy's own if the Life screensaver is missing. To undo: delete this file.
+if [[ -x $HOME/.local/bin/life-screensaver ]]; then
+  exec "$HOME/.local/bin/life-screensaver" --screensaver
+fi
+exec /usr/bin/omarchy-screensaver "$@"

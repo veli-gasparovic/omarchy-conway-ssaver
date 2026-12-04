@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""Life screensaver: Conway's Game of Life in the terminal, Omarchy screensaver style.
+
+Each terminal cell holds two square "pixels" drawn with half blocks (▀), the same
+chunky look as the Omarchy logo. Every STAMP_EVERY seconds the Omarchy logo
+(~/.config/omarchy/branding/screensaver.txt) or the clock is assembled out of
+pixels with a retro effect (random sequence, wipe, rain, converge), held for a
+moment with a highlight sweep, then handed to the colony to dissolve.
+
+Colors follow the current Omarchy theme. Stdlib only.
+
+  life-screensaver               run in the current terminal (any key exits)
+  life-screensaver --screensaver as Omarchy's screensaver: also exits when the
+                                 window loses focus, hides the mouse cursor and
+                                 closes the screensaver on every monitor on exit
+  life-screensaver --bench       time the simulation and exit
+"""
+
+import os
+import random
+import select
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None
+
+# ---------- tweakables ----------
+GENS_PER_SEC = 10
+FRAME_SEC = 1 / 30          # frame time while an effect is running
+STAMP_EVERY = 20            # seconds between logo / clock stamps
+SEED_DENSITY = 0.18
+RESEED_BELOW = 0.015        # population fraction that triggers a new splash
+STAGNANT_CHANGES = 0.002    # fewer births+deaths per generation than this fraction ...
+STAGNANT_SECS = 4           # ... for this long counts as stagnant
+SCREENSAVER_CLASS = "org.omarchy.screensaver"
+
+# pixel states
+DEAD, ALIVE, NEW, FADE1, FADE2, FADE3, STAMP, BRIGHT = range(8)
+GRADIENT_STEPS = 64
+
+DIGITS = {
+    "0": ["111", "101", "101", "101", "111"],
+    "1": ["010", "110", "010", "010", "111"],
+    "2": ["111", "001", "111", "100", "111"],
+    "3": ["111", "001", "111", "001", "111"],
+    "4": ["101", "101", "111", "001", "001"],
+    "5": ["111", "100", "111", "001", "111"],
+    "6": ["111", "100", "111", "101", "111"],
+    "7": ["111", "001", "001", "001", "001"],
+    "8": ["111", "101", "111", "101", "111"],
+    "9": ["111", "101", "111", "001", "111"],
+    ":": ["0", "1", "0", "1", "0"],
+}
+
+FALLBACK_THEME = {
+    "accent": "#7aa2f7", "bright_foreground": "#c0caf5", "bright_cyan": "#0db9d7",
+    "blue": "#7aa2f7", "magenta": "#ad8ee6", "red": "#f7768e",
+}
+
+
+# ---------- colors ----------
+
+def hex_rgb(s):
+    s = s.strip().lstrip("#")
+    return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def load_theme():
+    path = Path.home() / ".local/state/omarchy/current/theme/colors.toml"
+    theme = dict(FALLBACK_THEME)
+    if tomllib:
+        try:
+            theme.update({k: v for k, v in tomllib.loads(path.read_text()).items() if isinstance(v, str)})
+        except (OSError, ValueError):
+            pass
+    pick = lambda *names: next(hex_rgb(theme[n]) for n in names if n in theme and theme[n].startswith("#"))
+    stops = [pick("bright_cyan", "cyan", "accent"), pick("blue", "accent"),
+             pick("magenta", "bright_magenta", "accent"), pick("red", "bright_red", "accent")]
+    return stops, pick("bright_foreground", "foreground", "accent")
+
+
+def mix(a, b, t):
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def scale(c, f):
+    return tuple(round(x * f) for x in c)
+
+
+def build_palette(stops, bright_fg):
+    """palette[state][g] -> (fg SGR, bg SGR) for gradient step g."""
+    white = (255, 255, 255)
+    pal = []
+    for state in range(8):
+        row = []
+        for g in range(GRADIENT_STEPS):
+            t = g / (GRADIENT_STEPS - 1) * (len(stops) - 1)
+            i = min(int(t), len(stops) - 2)
+            base = mix(stops[i], stops[i + 1], t - i)
+            c = {
+                DEAD: (0, 0, 0),
+                ALIVE: scale(base, 0.72),
+                NEW: mix(base, white, 0.30),
+                FADE1: scale(base, 0.38),
+                FADE2: scale(base, 0.20),
+                FADE3: scale(base, 0.09),
+                STAMP: mix(base, bright_fg, 0.45),
+                BRIGHT: mix(base, white, 0.85),
+            }[state]
+            row.append(("\x1b[38;2;%d;%d;%dm" % c, "\x1b[48;2;%d;%d;%dm" % c))
+        pal.append(row)
+    return pal
+
+
+# ---------- bitmaps for stamps ----------
+
+def logo_bitmap():
+    """The branding text as a pixel bitmap: █ = both halves, ▀ = top, ▄ = bottom."""
+    path = Path.home() / ".config/omarchy/branding/screensaver.txt"
+    try:
+        lines = path.read_text().rstrip("\n").split("\n")
+    except OSError:
+        return []
+    lines = [l.rstrip() for l in lines]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    pts = []
+    for r, line in enumerate(lines):
+        for x, ch in enumerate(line):
+            if ch == " ":
+                continue
+            top, bot = {"▀": (1, 0), "▄": (0, 1), "▌": (1, 1), "▐": (1, 1)}.get(ch, (1, 1))
+            if top:
+                pts.append((x, 2 * r))
+            if bot:
+                pts.append((x, 2 * r + 1))
+    return pts
+
+
+def clock_bitmap(max_w, max_h):
+    text = time.strftime("%H:%M")
+    widths = [len(DIGITS[ch][0]) for ch in text]
+    units_w = sum(widths) + len(text) - 1
+    s = max(1, min(int(max_w * 0.45 / units_w), int(max_h * 0.35 / 5)))
+    pts, left = [], 0
+    for ch, w in zip(text, widths):
+        for gy, row in enumerate(DIGITS[ch]):
+            for gx, bit in enumerate(row):
+                if bit == "1":
+                    for dy in range(s):
+                        for dx in range(s):
+                            pts.append((left + gx * s + dx, gy * s + dy))
+        left += (w + 1) * s
+    return pts
+
+
+# ---------- the show ----------
+
+class Show:
+    def __init__(self, cols, rows, palette):
+        self.cols, self.rows = cols, rows
+        self.W, self.H = cols, rows * 2
+        self.pal = palette
+        W, H = self.W, self.H
+        self.mask = (1 << W) - 1
+        self.A = [0] * H                       # alive bits per pixel row
+        self.births = [0] * H
+        self.deaths = [[0] * H for _ in range(3)]   # last 3 generations, newest first
+        self.state = bytearray(W * H)          # life state per pixel
+        self.overlay = {}                      # pixel -> state, drawn over the life state
+        self.grad = bytearray(
+            min(GRADIENT_STEPS - 1, int((0.7 * x / max(1, W - 1) + 0.3 * y / max(1, H - 1)) * GRADIENT_STEPS))
+            for y in range(H) for x in range(W))
+        self.flag = bytearray(cols * rows)
+        self.dirty = []
+        self.full_redraw = True
+        self.changes = 0
+        self.population = 0
+
+    # --- drawing ---
+    def touch(self, idx):
+        c = (idx // self.W >> 1) * self.cols + idx % self.W
+        if not self.flag[c]:
+            self.flag[c] = 1
+            self.dirty.append(c)
+
+    def set_overlay(self, new):
+        old = self.overlay
+        for k, v in old.items():
+            if new.get(k, -1) != v:
+                self.touch(k)
+        for k, v in new.items():
+            if old.get(k, -1) != v:
+                self.touch(k)
+        self.overlay = new
+
+    def render(self):
+        W, cols, pal, st, ov, grad = self.W, self.cols, self.pal, self.state, self.overlay, self.grad
+        if self.full_redraw:
+            cells = range(cols * self.rows)
+            self.full_redraw = False
+        else:
+            cells = sorted(self.dirty)
+        out = []
+        last = -2
+        last_fg = last_bg = None
+        for c in cells:
+            r, x = divmod(c, cols)
+            top = 2 * r * W + x
+            bot = top + W
+            ts = ov.get(top, st[top]) if ov else st[top]
+            bs = ov.get(bot, st[bot]) if ov else st[bot]
+            fg = pal[ts][grad[top]][0]
+            bg = pal[bs][grad[bot]][1]
+            if c != last + 1 or x == 0:
+                out.append("\x1b[%d;%dH" % (r + 1, x + 1))
+            if fg != last_fg:
+                out.append(fg)
+                last_fg = fg
+            if bg != last_bg:
+                out.append(bg)
+                last_bg = bg
+            out.append("▀")
+            last = c
+        for c in self.dirty:
+            self.flag[c] = 0
+        self.dirty = []
+        return "".join(out)
+
+    # --- life ---
+    def sprinkle(self, density, x0=0, y0=0, x1=None, y1=None, round_=False, keep_clear=None):
+        x1 = self.W if x1 is None else x1
+        y1 = self.H if y1 is None else y1
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(1, (x1 - x0) / 2), max(1, (y1 - y0) / 2)
+        kx0, ky0, kx1, ky1 = keep_clear or (0, 0, -1, -1)
+        rnd = random.random
+        for y in range(max(0, y0), min(self.H, y1)):
+            row = self.A[y]
+            for x in range(max(0, x0), min(self.W, x1)):
+                if round_ and ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 > 1:
+                    continue
+                if kx0 <= x < kx1 and ky0 <= y < ky1:
+                    continue
+                if rnd() < density and not (row >> x) & 1:
+                    row |= 1 << x
+                    i = y * self.W + x
+                    self.state[i] = NEW
+                    self.touch(i)
+            self.A[y] = row
+
+    def step(self):
+        A, W, H, m = self.A, self.W, self.H, self.mask
+        sh = W - 1
+        L = [((r << 1) | (r >> sh)) & m for r in A]
+        R = [(r >> 1) | ((r & 1) << sh) for r in A]
+        nxt = [0] * H
+        births = [0] * H
+        died = [0] * H
+        changes = pop = 0
+        for y in range(H):
+            u, d = (y - 1) % H, (y + 1) % H
+            s0 = s1 = s2 = 0
+            for n in (L[u], A[u], R[u], L[y], R[y], L[d], A[d], R[d]):
+                c0 = s0 & n
+                s0 ^= n
+                c1 = s1 & c0
+                s1 ^= c0
+                s2 ^= c1
+            cur = A[y]
+            new = s1 & ~s2 & (s0 | cur) & m
+            nxt[y] = new
+            births[y] = new & ~cur
+            died[y] = cur & ~new
+            changes += (births[y] | died[y]).bit_count()
+            pop += new.bit_count()
+        prev_births = self.births
+        d3 = self.deaths[2]                     # died 3 generations ago: fades out now
+        self.deaths = [died] + self.deaths[:2]
+        self.A, self.births = nxt, births
+        self.changes, self.population = changes, pop
+
+        # visual update: only pixels whose state can have changed
+        st, d0, d1, d2 = self.state, self.deaths[0], self.deaths[1], self.deaths[2]
+        for y in range(H):
+            u = births[y] | prev_births[y] | d0[y] | d1[y] | d2[y] | d3[y]
+            if not u:
+                continue
+            row, b, base = nxt[y], births[y], y * W
+            while u:
+                low = u & -u
+                x = low.bit_length() - 1
+                u ^= low
+                if row & low:
+                    s = NEW if b & low else ALIVE
+                elif d0[y] & low:
+                    s = FADE1
+                elif d1[y] & low:
+                    s = FADE2
+                elif d2[y] & low:
+                    s = FADE3
+                else:
+                    s = DEAD
+                i = base + x
+                if st[i] != s:
+                    st[i] = s
+                    self.touch(i)
+
+    # --- stamps ---
+    def commit_stamp(self, pts, box):
+        x0, y0, x1, y1 = box
+        W = self.W
+        clear = 0
+        for x in range(max(0, x0), min(W, x1)):
+            clear |= 1 << x
+        for y in range(max(0, y0), min(self.H, y1)):
+            self.A[y] &= ~clear
+            for h in self.deaths:
+                h[y] &= ~clear
+            self.births[y] &= ~clear
+            for x in range(max(0, x0), min(W, x1)):
+                i = y * W + x
+                if self.state[i] != DEAD:
+                    self.state[i] = DEAD
+                    self.touch(i)
+        for x, y in pts:
+            if 0 <= x < W and 0 <= y < self.H:
+                self.A[y] |= 1 << x
+                i = y * W + x
+                self.state[i] = ALIVE
+                self.touch(i)
+        self.set_overlay({})
+
+
+class Stamp:
+    """One logo/clock appearance: effect in, highlight sweep, then commit to the colony."""
+
+    def __init__(self, show, pts, effect=None):
+        self.show = show
+        W, H = show.W, show.H
+        bw = max(x for x, _ in pts) + 1
+        bh = max(y for _, y in pts) + 1
+        # random placement keeps it from sitting in one spot all night
+        ox = random.randint(2, max(2, W - bw - 2)) if W - bw > 4 else max(0, (W - bw) // 2)
+        oy = random.randint(2, max(2, H - bh - 2)) if H - bh > 4 else max(0, (H - bh) // 2)
+        self.pts = [(x + ox, y + oy) for x, y in pts if 0 <= x + ox < W and 0 <= y + oy < H]
+        self.box = (ox - 2, oy - 2, ox + bw + 2, oy + bh + 2)
+        x0, y0, x1, y1 = self.box
+        own = {y * W + x for x, y in self.pts}
+        self.base = {y * W + x: DEAD for y in range(max(0, y0), min(H, y1))
+                     for x in range(max(0, x0), min(W, x1)) if y * W + x not in own}
+        self.idx = [y * W + x for x, y in self.pts]
+        self.effect = effect or random.choice(["sequence", "wipe", "rain", "converge"])
+        self.t0 = time.monotonic()
+        n = len(self.pts)
+        rnd = random.random
+        if self.effect == "sequence":
+            order = list(range(n))
+            random.shuffle(order)
+            self.rank = [0] * n
+            for r, i in enumerate(order):
+                self.rank[i] = r / max(1, n - 1)
+            self.dur = 1.2
+        elif self.effect == "wipe":
+            keys = [(x - ox) + (y - oy) * 0.6 for x, y in self.pts]
+            kmax = max(keys) or 1
+            self.key = [k / kmax for k in keys]
+            self.dur = 1.0
+        elif self.effect == "rain":
+            self.fall = []
+            for x, y in self.pts:
+                y_start = oy - 2 - random.randint(2, 18)
+                delay = rnd() * 0.9 + (oy + bh - y) / max(1, bh) * 0.35
+                self.fall.append((delay, y_start, 60.0))
+            self.dur = max(d + (y - ys) / v for (d, ys, v), (_, y) in zip(self.fall, self.pts)) + 0.05
+        else:  # converge
+            self.start = [(rnd() * W, rnd() * H, rnd() * 0.45) for _ in self.pts]
+            self.dur = 1.6
+        self.sweep_dur = 0.9
+        self.hold = 0.8
+        self.total = self.dur + self.sweep_dur + self.hold
+
+    def frame(self):
+        """Update the overlay for now; returns True when finished."""
+        t = time.monotonic() - self.t0
+        show, W, H = self.show, self.show.W, self.show.H
+        ov = dict(self.base)
+        if t < self.dur:
+            p = t / self.dur
+            e = self.effect
+            if e == "sequence":
+                for i, r in zip(self.idx, self.rank):
+                    if r <= p:
+                        ov[i] = BRIGHT if p - r < 0.12 else STAMP
+            elif e == "wipe":
+                front = p * 1.15
+                for i, k in zip(self.idx, self.key):
+                    if k <= front - 0.15:
+                        ov[i] = STAMP
+                    elif k <= front:
+                        ov[i] = BRIGHT
+            elif e == "rain":
+                for (x, y), (delay, ys, v), i in zip(self.pts, self.fall, self.idx):
+                    if t < delay:
+                        continue
+                    yy = ys + (t - delay) * v
+                    if yy >= y:
+                        ov[i] = STAMP
+                    elif yy >= 0:
+                        j = int(yy) * W + x
+                        if j not in ov or ov[j] == DEAD:
+                            ov[j] = BRIGHT
+            else:
+                for (x, y), (sx, sy, delay), i in zip(self.pts, self.start, self.idx):
+                    q = min(1.0, max(0.0, (t - delay) / (self.dur - 0.45)))
+                    if q >= 1:
+                        ov[i] = STAMP
+                        continue
+                    q = 1 - (1 - q) ** 3
+                    xx, yy = int(sx + (x - sx) * q), int(sy + (y - sy) * q)
+                    if 0 <= xx < W and 0 <= yy < H:
+                        ov[yy * W + xx] = BRIGHT
+        else:
+            ts = t - self.dur
+            x0, y0, x1, y1 = self.box
+            span = (x1 - x0) + (y1 - y0) * 0.6
+            front = ts / self.sweep_dur * (span + 8) + x0 - 4
+            for (x, y), i in zip(self.pts, self.idx):
+                k = x + (y - y0) * 0.6
+                ov[i] = BRIGHT if ts < self.sweep_dur and front - 4 <= k <= front else STAMP
+        show.set_overlay(ov)
+        if t >= self.total:
+            show.commit_stamp(self.pts, self.box)
+            return True
+        return False
+
+
+# ---------- terminal + session ----------
+
+class Terminal:
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        self.out = sys.stdout.fileno()
+        self.saved = termios.tcgetattr(self.fd) if os.isatty(self.fd) else None
+
+    def __enter__(self):
+        if self.saved:
+            tty.setcbreak(self.fd)
+        self.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b]11;rgb:00/00/00\x07\x1b[2J")
+        return self
+
+    def __exit__(self, *exc):
+        self.write("\x1b[0m\x1b[2J\x1b[?7h\x1b[?25h\x1b[?1049l")
+        if self.saved:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+    def write(self, s):
+        data = s.encode()
+        while data:
+            try:
+                n = os.write(self.out, data)
+            except BlockingIOError:
+                select.select([], [self.out], [], 0.1)
+                continue
+            data = data[n:]
+
+    def key_pressed(self, timeout):
+        if not self.saved:
+            time.sleep(timeout)
+            return False
+        r, _, _ = select.select([self.fd], [], [], max(0, timeout))
+        if r:
+            try:
+                os.read(self.fd, 64)
+            except OSError:
+                pass
+            return True
+        return False
+
+    def size(self):
+        s = os.get_terminal_size(self.out)
+        return s.columns, s.lines
+
+
+def hyprctl(*args, ok=False):
+    """stdout of hyprctl, or with ok=True whether it exited 0 (what Omarchy's scripts test)."""
+    try:
+        r = subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=3)
+        return r.returncode == 0 if ok else r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False if ok else ""
+
+
+def screensaver_focused():
+    import json
+    try:
+        return json.loads(hyprctl("activewindow", "-j") or "{}").get("class") == SCREENSAVER_CLASS
+    except ValueError:
+        return True  # don't quit on a hiccup
+
+
+def set_cursor_invisible(invisible):
+    # Same as omarchy-screensaver: Lua eval, legacy keyword only if that fails.
+    v = "true" if invisible else "false"
+    if not hyprctl("eval", "hl.config({ cursor = { invisible = %s } })" % v, ok=True):
+        hyprctl("keyword", "cursor:invisible", v)
+
+
+def ensure_fullscreen():
+    """Omarchy's window rule fullscreens the screensaver; if that didn't happen, ask for it."""
+    import json
+    try:
+        w = json.loads(hyprctl("activewindow", "-j") or "{}")
+    except ValueError:
+        return
+    if w.get("class") != SCREENSAVER_CLASS or w.get("fullscreen"):
+        return
+    if not hyprctl("dispatch", 'hl.dsp.window.fullscreen({ mode = "fullscreen" })', ok=True):
+        hyprctl("dispatch", "fullscreen", "0")
+
+
+def run(screensaver=False):
+    stop = {"flag": False, "resize": False}
+    signal.signal(signal.SIGTERM, lambda *_: stop.update(flag=True))
+    signal.signal(signal.SIGHUP, lambda *_: stop.update(flag=True))
+    signal.signal(signal.SIGINT, lambda *_: stop.update(flag=True))
+    signal.signal(signal.SIGWINCH, lambda *_: stop.update(resize=True))
+
+    if screensaver:
+        set_cursor_invisible(True)
+    stops, bright_fg = load_theme()
+    palette = build_palette(stops, bright_fg)
+    logo = logo_bitmap()
+    term = Terminal()
+    try:
+        with term:
+            # A fresh terminal starts at 80x24 and is resized once the compositor has sized the window.
+            deadline = time.monotonic() + 2
+            while term.size() == (80, 24) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if screensaver and term.size() == (80, 24):
+                ensure_fullscreen()
+                deadline = time.monotonic() + 1.5
+                while term.size() == (80, 24) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            started = time.monotonic()
+            next_focus_check = started + 1
+            seen_focus = False
+            while not stop["flag"]:
+                stop["resize"] = False
+                cols, rows = term.size()
+                show = Show(cols, rows, palette)
+                term.write("\x1b[2J")
+                logo_fits = bool(logo) and max(x for x, _ in logo) + 4 < show.W and max(y for _, y in logo) + 4 < show.H
+                kinds = (["logo", "clock"] if logo_fits else ["clock"])
+                stamp = Stamp(show, logo if logo_fits else clock_bitmap(show.W, show.H), "converge")
+                seeded = False
+                turn = 1
+                last_stamp = time.monotonic()
+                next_gen = time.monotonic()
+                quiet_since = None
+                while not stop["flag"] and not stop["resize"]:
+                    now = time.monotonic()
+                    if stamp:
+                        if stamp.frame():
+                            if not seeded:
+                                # The colony appears around the first logo, which then gets eaten from the outside in.
+                                seeded = True
+                                x0, y0, x1, y1 = stamp.box
+                                show.sprinkle(SEED_DENSITY, keep_clear=(x0 - 6, y0 - 4, x1 + 6, y1 + 4))
+                            stamp = None
+                            last_stamp = now
+                            next_gen = now + 0.15
+                        wait = FRAME_SEC
+                    else:
+                        if now >= next_gen:
+                            show.step()
+                            next_gen += 1 / GENS_PER_SEC
+                            if next_gen < now:
+                                next_gen = now + 1 / GENS_PER_SEC
+                            cells = show.W * show.H
+                            if show.population < cells * RESEED_BELOW:
+                                splash(show)
+                                quiet_since = None
+                            elif show.changes < cells * STAGNANT_CHANGES:
+                                quiet_since = quiet_since or now
+                                if now - quiet_since > STAGNANT_SECS:
+                                    splash(show)
+                                    quiet_since = None
+                            else:
+                                quiet_since = None
+                        if now - last_stamp >= STAMP_EVERY:
+                            kind = kinds[turn % len(kinds)]
+                            turn += 1
+                            pts = logo if kind == "logo" else clock_bitmap(show.W, show.H)
+                            stamp = Stamp(show, pts)
+                        wait = max(0.0, min(next_gen - time.monotonic(), FRAME_SEC if stamp else 1))
+                    term.write(show.render())
+                    if term.key_pressed(wait):
+                        stop["flag"] = True
+                    if screensaver and time.monotonic() >= next_focus_check:
+                        next_focus_check = time.monotonic() + 1
+                        focused = screensaver_focused()
+                        seen_focus = seen_focus or focused
+                        if not focused and (seen_focus or time.monotonic() - started > 3):
+                            stop["flag"] = True
+    finally:
+        if screensaver:
+            set_cursor_invisible(False)
+            # Close the screensaver on the other monitors too, like Omarchy's own does.
+            subprocess.run(["pkill", "-f", "[o]rg.omarchy.screensaver"], capture_output=True)
+
+
+def splash(show):
+    """Drop a round patch of fresh soup somewhere: keeps the field busy without a hard reset."""
+    r = max(6, min(show.W, show.H) // 4)
+    cx, cy = random.randint(0, show.W - 1), random.randint(0, show.H - 1)
+    show.sprinkle(0.35, cx - r, cy - r, cx + r, cy + r, round_=True)
+
+
+def bench():
+    show = Show(160, 45, build_palette(*load_theme()))
+    show.sprinkle(SEED_DENSITY)
+    show.render()
+    t = time.perf_counter()
+    n = 100
+    for _ in range(n):
+        show.step()
+        show.render()
+    dt = (time.perf_counter() - t) / n
+    print(f"{show.W}x{show.H} pixels: {dt * 1000:.1f} ms per generation incl. render "
+          f"({dt * GENS_PER_SEC * 100:.0f}% of one core at {GENS_PER_SEC} gen/s)")
+
+
+if __name__ == "__main__":
+    if "--bench" in sys.argv:
+        bench()
+    else:
+        run(screensaver="--screensaver" in sys.argv)
